@@ -1,0 +1,1227 @@
+import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { cn } from '../../utils/helpers';
+import { toCents, toMoney, applyPercent } from '../../utils/money';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Button, LoadingOverlay } from '../../components/ui';
+import { productsAPI, customersAPI, salesAPI, shiftAPI, warehousesAPI } from '../../services/api';
+import type { ShiftSession, ShiftSummary } from '../../services/api';
+import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
+import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
+import { useCompanySettings } from '../../hooks/useCompanySettings';
+import { playScanSound } from '../../utils/audio';
+import toast from 'react-hot-toast';
+
+// ── Internal types ──────────────────────────────────────────────────────────
+interface POSProduct {
+    id: string;
+    code: string;
+    name: string;
+    price: number | string;
+    currentStock: number;
+    packSize?: number | string;
+    barcode?: string;
+    unit?: string;
+    warehouseStocks?: Array<{ warehouseId: string; quantity: number }>;
+}
+
+interface POSCustomer {
+    id: string;
+    name: string;
+    phone?: string;
+    code?: string;
+}
+
+interface CartReservation { id: string }
+
+interface CartItem {
+    productId: string;
+    product: POSProduct;
+    packSize: number;
+    unitMode: 'box' | 'unit';
+    quantity: number;
+    unitPrice: number;
+    discountPct: number;
+    discount: DiscountInfo | null;
+    total: number;
+    reservations?: CartReservation[];
+}
+
+interface PriceTier { minQty: number; price: number }
+import {
+    calculatePOSDiscounts,
+    recordCampaignUsages
+} from '../../utils/crmIntegration';
+import { usePagination } from '../../components/ui/Pagination';
+import { HiOutlinePlay, HiOutlineStop, HiOutlineLockClosed, HiOutlineBanknotes, HiOutlineCloudArrowUp } from 'react-icons/hi2';
+import { useSyncManager } from '../../hooks/commercial/useSyncManager';
+import { offlineDB } from '../../services/offline/offlineDB';
+import { commercialAPI } from '../../services/api/commercial.api';
+
+// Components
+import { CommercialProductGrid } from '../../components/commercial/pos/CommercialProductGrid';
+import { CommercialCartPanel } from '../../components/commercial/pos/CommercialCartPanel';
+import type { HeldSale } from '../../components/commercial/pos/CommercialCartPanel';
+import { CommercialPaymentModal } from '../../components/commercial/pos/CommercialPaymentModal';
+import type { PaymentEntry } from '../../components/commercial/pos/CommercialPaymentModal';
+import { CommercialShiftModal } from '../../components/commercial/pos/CommercialShiftModal';
+import type { ShiftData } from '../../components/commercial/pos/CommercialShiftModal';
+import { CommercialReceiptModal } from '../../components/commercial/pos/CommercialReceiptModal';
+import type { ReceiptData } from '../../components/commercial/pos/CommercialReceiptModal';
+import { CommercialScaleModal } from '../../components/commercial/pos/CommercialScaleModal';
+import { CommercialCashMovementModal } from '../../components/commercial/pos/CommercialCashMovementModal';
+import { CommercialShortcutsHUD, ShortcutsHintBadge } from '../../components/commercial/pos/CommercialShortcutsHUD';
+import { CommercialDiscountModal } from '../../components/commercial/pos/CommercialDiscountModal';
+import type { DiscountInfo } from '../../components/commercial/pos/CommercialDiscountModal';
+
+export default function CommercialPOS() {
+    const location = useLocation();
+    const navigate = useNavigate();
+    const searchInputRef = useRef<HTMLInputElement>(null);
+
+
+    // ── Shift Management (DB-backed) — MUST be first so warehouseId is known ──
+    const queryClient = useQueryClient();
+    const { data: activeShift, isLoading: loadingShift } = useQuery<ShiftSession | null>({
+        queryKey: ['commercial', 'shift'],
+        queryFn: () => shiftAPI.getCurrent(),
+        refetchInterval: 60_000,
+        retry: false,
+    });
+
+    const { isOnline, pendingCount } = useSyncManager(activeShift?.companyId);
+    const { data: shiftSummary } = useQuery<ShiftSummary | null>({
+        queryKey: ['commercial', 'shift', 'summary'],
+        queryFn: () => shiftAPI.getSummary(),
+        enabled: !!activeShift,
+        refetchInterval: 30_000,
+    });
+
+    // Fetch warehouse list (for name display in header + shift modal)
+    const { data: warehouses = [] } = useQuery({
+        queryKey: ['warehouses'],
+        queryFn: async () => {
+            const data = await warehousesAPI.getAll();
+            return Array.isArray(data) ? data : (data?.data || []);
+        },
+    });
+    const activeWarehouse = useMemo(() =>
+        (warehouses as any[]).find((w: any) => w.id === activeShift?.warehouseId),
+        [warehouses, activeShift?.warehouseId]
+    );
+
+    // ── Multi-warehouse product loading ──────────────────────────────────────
+    // Once the shift is loaded, we know which warehouse the POS is bound to.
+    // Pass warehouseId so the backend overrides currentStock with per-warehouse qty.
+    const shiftWarehouseId = activeShift?.warehouseId;
+
+    const { data: products = [], isLoading: loadingProducts } = useQuery({
+        queryKey: ['commercial', 'products', shiftWarehouseId ?? 'global'],
+        queryFn: async () => {
+            const data = await productsAPI.getAll({
+                originModule: 'commercial',
+                limit: 5000,
+                ...(shiftWarehouseId ? { warehouseId: shiftWarehouseId } : {})
+            });
+            return Array.isArray(data) ? data : (data?.data || []);
+        },
+        enabled: !loadingShift && isOnline,
+    });
+
+    const { data: customers = [] } = useQuery({
+        queryKey: ['commercial', 'customers'],
+        queryFn: async () => {
+            const data = await customersAPI.getAll();
+            return Array.isArray(data) ? data : (data?.data || []);
+        },
+        enabled: isOnline
+    });
+
+    // Offline data fallbacks
+    const [offlineProducts, setOfflineProducts] = useState<POSProduct[]>([]);
+    const [offlineCustomers, setOfflineCustomers] = useState<POSCustomer[]>([]);
+
+    useEffect(() => {
+        if (!isOnline) {
+            offlineDB.products.toArray().then(rows => setOfflineProducts(rows as POSProduct[]));
+            offlineDB.customers.toArray().then(rows => setOfflineCustomers(rows as POSCustomer[]));
+        }
+    }, [isOnline]);
+
+    const displayProducts: POSProduct[] = isOnline ? (products as POSProduct[]) : offlineProducts;
+    const displayCustomers: POSCustomer[] = isOnline ? (customers as POSCustomer[]) : offlineCustomers;
+
+    // Carregar price tiers de todos os produtos em batch (1 request)
+    const productIds = useMemo(() => (products as POSProduct[]).map(p => p.id), [products]);
+    const { data: priceTiersMap = {} } = useQuery<Record<string, PriceTier[]>>({
+        queryKey: ['commercial', 'price-tiers', productIds],
+        queryFn: () => productsAPI.getPriceTiersBatch(productIds),
+        enabled: productIds.length > 0,
+        staleTime: 5 * 60 * 1000,
+    });
+
+    /** Retorna o preço escalonado para uma quantidade, ou o preço base. */
+    const resolvePrice = useCallback((productId: string, basePrice: number, qty: number): number => {
+        const tiers = (priceTiersMap as Record<string, PriceTier[]>)[productId];
+        if (!tiers || tiers.length === 0) return basePrice;
+        const applicable = tiers.filter(t => qty >= t.minQty).sort((a, b) => b.minQty - a.minQty);
+        return applicable.length > 0 ? applicable[0].price : basePrice;
+    }, [priceTiersMap]);
+
+    // ── Company Settings (IVA rate) ──────────────────────────────────────────
+    const { settings: companySettings } = useCompanySettings();
+    const ivaRate = companySettings?.ivaRate ?? 16;
+
+    // ── POS State ────────────────────────────────────────────────────────────
+    const [posSearch, setPosSearch] = useState('');
+    const [cart, setCart] = useState<CartItem[]>([]);
+    const [selectedCustomer, setSelectedCustomer] = useState<POSCustomer | null>(null);
+    const [customerName, setCustomerName] = useState('');
+
+
+    // Track processing state for each action (e.g., product addition, qty change)
+    const [processingActions, setProcessingActions] = useState<Record<string, boolean>>({});
+
+    const setActionLoading = (id: string, isLoading: boolean) => {
+        setProcessingActions(prev => ({ ...prev, [id]: isLoading }));
+    };
+
+    // ── Hardware State ──────────────────────────────────────────────────────-
+    const [cashDrawerOpen, setCashDrawerOpen] = useState(false);
+
+    // ── Held Sales (Parking) - persisted to localStorage ────────────────────
+    const [heldSales, setHeldSales] = useState<HeldSale[]>(() => {
+        try {
+            const stored = localStorage.getItem('pos_held_sales');
+            return stored ? JSON.parse(stored) : [];
+        } catch { return []; }
+    });
+
+    const heldSalesQuotaWarned = useRef(false);
+    useEffect(() => {
+        try {
+            localStorage.setItem('pos_held_sales', JSON.stringify(heldSales));
+            heldSalesQuotaWarned.current = false;
+        } catch (err) {
+            // QuotaExceededError → show once, don't spam on each re-render
+            if (!heldSalesQuotaWarned.current) {
+                heldSalesQuotaWarned.current = true;
+                const isQuota = err instanceof DOMException && err.name === 'QuotaExceededError';
+                toast.error(
+                    isQuota
+                        ? 'Espaço local cheio: vendas suspensas não puderam ser persistidas. Finalize ou descarte algumas.'
+                        : 'Falha ao gravar vendas suspensas no armazenamento local.',
+                    { duration: 6000 }
+                );
+            }
+        }
+    }, [heldSales]);
+
+
+    const [showShiftModal, setShowShiftModal] = useState(false);
+    const [shiftModalMode, setShiftModalMode] = useState<'open' | 'close'>('open');
+    const [showScaleModal, setShowScaleModal] = useState(false);
+    const [scaleProduct, setScaleProduct] = useState<{ name: string; unitPrice: number; unit?: string } | null>(null);
+
+    // Build ShiftData shape for the modal from the DB session + summary
+    const shift: ShiftData | null = useMemo(() => {
+        if (!activeShift) return null;
+        const s = shiftSummary;
+        return {
+            openedAt: new Date(activeShift.openedAt), // openedAt is ISO string from API
+            openingBalance: Number(activeShift.openingBalance),
+            cashSales: s?.byPaymentMethod?.cash ?? Number(activeShift.cashSales),
+            mpesaSales: s?.byPaymentMethod?.mpesa ?? Number(activeShift.mpesaSales),
+            cardSales: s?.byPaymentMethod?.card ?? Number(activeShift.cardSales),
+            creditSales: s?.byPaymentMethod?.credit ?? Number(activeShift.creditSales),
+            totalSales: s?.totalSales ?? Number(activeShift.totalSales),
+            saleCount: s?.salesCount ?? 0,
+            withdrawals: Number(activeShift.withdrawals || 0),
+            deposits: Number(activeShift.deposits || 0),
+        };
+    }, [activeShift, shiftSummary]);
+
+    const cashDrawerBalance = useMemo(() => {
+        if (!shift) return 0;
+        return shift.openingBalance + shift.cashSales + (shift.deposits || 0) - (shift.withdrawals || 0);
+    }, [shift]);
+
+    // ── Modals ──────────────────────────────────────────────────────────────-
+    const [showPaymentModal, setShowPaymentModal] = useState(false);
+    const [showReceiptModal, setShowReceiptModal] = useState(false);
+    const [lastReceipt, setLastReceipt] = useState<ReceiptData | null>(null);
+    const [checkoutLoading, setCheckoutLoading] = useState(false);
+    const [shiftLoading, setShiftLoading] = useState(false);
+    const [movementLoading, setMovementLoading] = useState(false);
+    const [showMovementModal, setShowMovementModal] = useState(false);
+    const [movementType, setMovementType] = useState<'cash_in' | 'cash_out'>('cash_in');
+    const [showShortcutsHUD, setShowShortcutsHUD] = useState(false);
+
+    // ── Discount state ──────────────────────────────────────────────────────
+    const [globalDiscount, setGlobalDiscount] = useState<DiscountInfo | null>(null);
+    const [discountModal, setDiscountModal] = useState<
+        | { scope: 'line'; productId: string }
+        | { scope: 'global' }
+        | null
+    >(null);
+
+
+
+    // ── Filtering & Pagination ──────────────────────────────────────────────-
+    const filteredProducts = useMemo(() => {
+        const available = displayProducts.filter((p: any) => {
+            // When bound to a warehouse, prefer per-warehouse stock; fall back to
+            // global currentStock so products without a warehouse entry stay visible.
+            const stock = shiftWarehouseId
+                ? (p.warehouseStocks?.find((ws: any) => ws.warehouseId === shiftWarehouseId)?.quantity ?? p.currentStock)
+                : p.currentStock;
+            return Number(stock) > 0;
+        });
+        if (!posSearch) return available;
+        const q = posSearch.toLowerCase();
+        return available.filter((p: any) =>
+            p.name.toLowerCase().includes(q) ||
+            p.code.toLowerCase().includes(q) ||
+            (p.barcode && p.barcode.toLowerCase().includes(q))
+        );
+    }, [displayProducts, posSearch, shiftWarehouseId]);
+
+    const posPagination = usePagination(filteredProducts, 12);
+
+    // ── Pre-fill from Quote ──────────────────────────────────────────────────
+    useEffect(() => {
+        const state = location.state as { fromQuote?: { items?: Array<{ productId: string; productName: string; price: number; quantity: number }>; customerId?: string; customerName: string; orderNumber: string } } | null;
+        if (state?.fromQuote && products.length > 0) {
+            const quote = state.fromQuote;
+
+            // Map items — cotações vêm com preço/quantidade em UNIDADES, então fixamos unitMode='unit'.
+            const newCart: CartItem[] = (quote.items || []).map(item => {
+                const product = (products as POSProduct[]).find(p => p.id === item.productId);
+                const packSize = Number(product?.packSize) || 1;
+                const unitPrice = toMoney(toCents(item.price));
+                const total = toMoney(Math.round(toCents(unitPrice) * item.quantity));
+                return {
+                    productId: item.productId,
+                    product: product || { id: item.productId, code: '', name: item.productName, price: item.price, currentStock: 999 },
+                    packSize,
+                    unitMode: 'unit',
+                    quantity: item.quantity,
+                    unitPrice,
+                    discountPct: 0,
+                    discount: null,
+                    total,
+                    reservations: [],
+                };
+            });
+
+            setCart(newCart);
+
+            // Set customer
+            if (quote.customerId) {
+                const foundCustomer = (customers as POSCustomer[]).find(c => c.id === quote.customerId);
+                if (foundCustomer) setSelectedCustomer(foundCustomer);
+                else setCustomerName(quote.customerName);
+            } else {
+                setCustomerName(quote.customerName);
+            }
+
+            toast.success(`Cotação ${quote.orderNumber} carregada!`);
+            
+            // Clear state so it doesn't re-run on every render or navigation
+            navigate(location.pathname, { replace: true, state: {} });
+        }
+    }, [location.state, products, customers, navigate, location.pathname]);
+
+    // ── Cart Logic ──────────────────────────────────────────────────────────-
+    // product.price = preço de venda DA CAIXA. unidade = price / packSize.
+    // O carrinho permite alternar entre 'box' (caixa) e 'unit' (unidade) por linha.
+    // Stock está sempre em unidades — convertemos qty × packSize quando o modo é 'box'.
+    const priceForMode = useCallback((product: POSProduct, mode: 'box' | 'unit', qty: number) => {
+        const boxPrice = Number(product.price) || 0;
+        const packSize = Number(product.packSize) || 1;
+        if (mode === 'box') {
+            return resolvePrice(product.id, boxPrice, qty);
+        }
+        const unitBase = boxPrice / packSize;
+        return resolvePrice(product.id, unitBase, qty);
+    }, [resolvePrice]);
+
+    /** Compute line total with line-discount applied, using cents to avoid float drift. */
+    const lineTotal = useCallback((quantity: number, unitPrice: number, discountPct: number): number => {
+        const gross = Math.round(toCents(unitPrice) * quantity);
+        const net = gross - applyPercent(gross, discountPct || 0);
+        return toMoney(Math.max(0, net));
+    }, []);
+
+    const addToCart = useCallback(async (product: POSProduct, qty = 1) => {
+        const packSize = Number(product.packSize) || 1;
+        const defaultMode: 'box' | 'unit' = 'unit';
+
+        // Determine factor based on existing item's mode (or default for new items)
+        const existing = cart.find(item => item.productId === product.id);
+        const effectiveMode = existing?.unitMode || defaultMode;
+        const factor = effectiveMode === 'box' ? (existing?.packSize || packSize) : 1;
+        const unitsNeeded = qty * factor;
+        const totalUnitsAfterAdd = ((existing?.quantity || 0) + qty) * factor;
+
+        if (totalUnitsAfterAdd > product.currentStock) {
+            toast.error('Stock insuficiente');
+            return;
+        }
+
+        const newQty = (existing?.quantity || 0) + qty;
+        const tieredPrice = priceForMode(product, effectiveMode, newQty);
+
+        if (existing && tieredPrice !== existing.unitPrice) {
+            toast(`Preço escalonado: ${tieredPrice.toLocaleString()} MTn/${effectiveMode === 'box' ? 'cx' : 'un'}`);
+        }
+
+        setCart(prev => {
+            const idx = prev.findIndex(i => i.productId === product.id);
+            if (idx >= 0) {
+                return prev.map(item =>
+                    item.productId === product.id
+                        ? {
+                            ...item,
+                            quantity: newQty,
+                            unitPrice: tieredPrice,
+                            total: lineTotal(newQty, tieredPrice, item.discountPct || 0),
+                          }
+                        : item
+                );
+            }
+            return [...prev, {
+                productId: product.id,
+                product,
+                packSize,
+                unitMode: defaultMode,
+                quantity: qty,
+                unitPrice: tieredPrice,
+                discountPct: 0,
+                discount: null,
+                total: lineTotal(qty, tieredPrice, 0),
+                reservations: []
+            }];
+        });
+        playScanSound();
+
+        if (!isOnline) return;
+        setActionLoading(product.id, true);
+        try {
+            const reservation = await commercialAPI.reserveItem(product.id, unitsNeeded, activeShift?.id);
+            if (reservation) {
+                setCart(prev => prev.map(item =>
+                    item.productId === product.id
+                        ? { ...item, reservations: [...(item.reservations || []), reservation as CartReservation] }
+                        : item
+                ));
+            }
+        } catch {
+            // Reservation is best-effort — stock is validated again at checkout.
+        } finally {
+            setActionLoading(product.id, false);
+        }
+    }, [priceForMode, lineTotal, isOnline, activeShift?.id, cart]);
+
+    const updateQuantity = useCallback(async (productId: string, qty: number) => {
+        const item = cart.find(i => i.productId === productId);
+        if (!item) return;
+
+        setActionLoading(productId, true);
+        try {
+            if (qty <= 0) {
+                if (isOnline && item.reservations) {
+                    for (const r of (item.reservations || [])) {
+                        await commercialAPI.releaseItem(r.id);
+                    }
+                }
+                setCart(c => c.filter(i => i.productId !== productId));
+                return;
+            }
+
+            const factor = item.unitMode === 'box' ? (item.packSize || 1) : 1;
+            const unitsNeeded = qty * factor;
+            if (unitsNeeded > item.product.currentStock) { toast.error('Stock insuficiente'); return; }
+
+            let newReservation: CartReservation | null = null;
+            let replaceReservations = false;
+            if (isOnline && qty > item.quantity) {
+                try {
+                    newReservation = await commercialAPI.reserveItem(productId, (qty - item.quantity) * factor, activeShift?.id) as CartReservation;
+                } catch {
+                    toast.error('Erro ao ajustar reserva de stock');
+                    return;
+                }
+            } else if (isOnline && qty < item.quantity) {
+                // Release all existing reservations and re-reserve the new lower quantity
+                try {
+                    for (const r of (item.reservations || [])) {
+                        await commercialAPI.releaseItem(r.id);
+                    }
+                    replaceReservations = true;
+                    if (qty > 0) {
+                        newReservation = await commercialAPI.reserveItem(productId, qty * factor, activeShift?.id) as CartReservation;
+                    }
+                } catch {
+                    // Non-blocking: continue with cart update even if release fails
+                }
+            }
+
+            setCart(c => c.map(it => {
+                if (it.productId !== productId) return it;
+                const tieredPrice = priceForMode(it.product, it.unitMode, qty);
+                const total = lineTotal(qty, tieredPrice, it.discountPct || 0);
+                const updatedReservations = replaceReservations
+                    ? (newReservation ? [newReservation] : [])
+                    : (newReservation ? [...(it.reservations || []), newReservation] : it.reservations);
+                return {
+                    ...it,
+                    quantity: qty,
+                    unitPrice: tieredPrice,
+                    total,
+                    reservations: updatedReservations
+                };
+            }));
+        } finally {
+            setActionLoading(productId, false);
+        }
+    }, [priceForMode, lineTotal, cart, isOnline, activeShift?.id]);
+
+
+
+    const removeFromCart = async (productId: string) => {
+        const item = cart.find(i => i.productId === productId);
+        setActionLoading(productId, true);
+        try {
+            if (isOnline && item?.reservations) {
+                for (const r of (item.reservations || [])) {
+                    await commercialAPI.releaseItem(r.id);
+                }
+            }
+            setCart(c => c.filter(i => i.productId !== productId));
+        } finally {
+            setActionLoading(productId, false);
+        }
+    };
+
+    // ── Calculations (cents-based to avoid float drift) ─────────────────────
+    const cartSubtotalCents = useMemo(
+        () => cart.reduce((s, i) => s + Math.round(toCents(i.unitPrice) * i.quantity), 0),
+        [cart]
+    );
+    const itemDiscountsCents = useMemo(
+        () => cart.reduce((s, i) => {
+            const lineCents = Math.round(toCents(i.unitPrice) * i.quantity);
+            return s + applyPercent(lineCents, i.discountPct || 0);
+        }, 0),
+        [cart]
+    );
+
+    const cartSubtotal = toMoney(cartSubtotalCents);
+    const itemDiscounts = toMoney(itemDiscountsCents);
+
+    const { totalDiscount: crmDiscount, appliedCampaigns } = useMemo(() =>
+        calculatePOSDiscounts(selectedCustomer?.id || null, cartSubtotal, customers),
+        [selectedCustomer, cartSubtotal, customers]
+    );
+    const crmDiscountCents = toCents(crmDiscount);
+
+    // Subtotal já com descontos de linha aplicados — base para desconto global
+    const subtotalAfterLineCents = Math.max(0, cartSubtotalCents - itemDiscountsCents);
+    const subtotalAfterLine = toMoney(subtotalAfterLineCents);
+
+    const globalDiscountCents = useMemo(() => {
+        if (!globalDiscount) return 0;
+        const raw = globalDiscount.kind === 'percent'
+            ? applyPercent(subtotalAfterLineCents, globalDiscount.value)
+            : toCents(globalDiscount.value);
+        return Math.min(Math.max(0, raw), subtotalAfterLineCents);
+    }, [globalDiscount, subtotalAfterLineCents]);
+    const globalDiscountAmount = toMoney(globalDiscountCents);
+
+    const cartDiscountCents = crmDiscountCents + itemDiscountsCents + globalDiscountCents;
+    const taxBaseCents = Math.max(0, cartSubtotalCents - cartDiscountCents);
+    const cartTaxCents = applyPercent(taxBaseCents, ivaRate);
+    const cartTotalCents = Math.max(0, cartSubtotalCents - cartDiscountCents + cartTaxCents);
+
+    const cartDiscount = toMoney(cartDiscountCents);
+    const cartTax = toMoney(cartTaxCents);
+    const cartTotal = toMoney(cartTotalCents);
+
+
+
+    // ── Discount handlers ────────────────────────────────────────────────────
+    const handleOpenLineDiscount = useCallback((productId: string) => {
+        setDiscountModal({ scope: 'line', productId });
+    }, []);
+
+    const handleOpenGlobalDiscount = useCallback(() => {
+        setDiscountModal({ scope: 'global' });
+    }, []);
+
+    const handleConfirmDiscount = useCallback((discount: DiscountInfo | null) => {
+        if (!discountModal) return;
+        if (discountModal.scope === 'global') {
+            setGlobalDiscount(discount);
+            toast.success(discount ? 'Desconto global aplicado' : 'Desconto global removido');
+        } else {
+            const { productId } = discountModal;
+            setCart(prev => prev.map(item => {
+                if (item.productId !== productId) return item;
+                if (!discount) {
+                    return { ...item, discountPct: 0, discount: null, total: lineTotal(item.quantity, item.unitPrice, 0) };
+                }
+                const lineBaseCents = Math.round(toCents(item.unitPrice) * item.quantity);
+                const pct = discount.kind === 'percent'
+                    ? discount.value
+                    : Math.min(100, (toCents(discount.value) / Math.max(lineBaseCents, 1)) * 100);
+                return { ...item, discountPct: pct, discount, total: lineTotal(item.quantity, item.unitPrice, pct) };
+            }));
+            toast.success(discount ? 'Desconto aplicado ao item' : 'Desconto removido');
+        }
+        setDiscountModal(null);
+    }, [discountModal, lineTotal]);
+
+    const lineDiscountTarget = useMemo(() => {
+        if (!discountModal || discountModal.scope !== 'line') return null;
+        return cart.find(i => i.productId === discountModal.productId) || null;
+    }, [discountModal, cart]);
+
+    // ── Checkout flow ────────────────────────────────────────────────────────-
+    const handleOpenCheckout = () => {
+        if (cart.length === 0) return;
+        if (!shift) {
+            toast('Abra o turno primeiro', { icon: '⚠️' });
+            setShiftModalMode('open');
+            setShowShiftModal(true);
+            return;
+        }
+        setShowPaymentModal(true);
+    };
+
+    const handleConfirmPayment = async (payments: PaymentEntry[], isCredit: boolean, creditDueDays: number) => {
+        setShowPaymentModal(false);
+        setCheckoutLoading(true);
+        try {
+            const totalPaid = payments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+            const primaryMethod = isCredit ? 'credit' : payments[0]?.method || 'cash';
+
+            // Build structured payment reference (JSON) for mixed/reference payments
+            const paymentRefData = payments.map(p => ({
+                method: p.method,
+                amount: Number(p.amount),
+                ...(p.reference ? { reference: p.reference } : {})
+            }));
+
+            // Recompute values safely avoiding floating point discrepancies before sending to backend.
+            // Backend opera SEMPRE em unidades — convertemos qty/unitPrice quando o item está em modo 'box'.
+            const sanitizedItems = cart.map(item => {
+                const qty = Number(item.quantity) || 0;
+                const unitPrice = Number(item.unitPrice) || 0;
+                const total = Number(item.total) || 0;
+                const discountPct = Number(item.discountPct) || 0;
+                const factor = item.unitMode === 'box' ? (Number(item.packSize) || 1) : 1;
+                const qtyUnits = qty * factor;
+                const unitPriceUnits = factor > 1 ? unitPrice / factor : unitPrice;
+                const discountAmount = discountPct > 0 ? (qtyUnits * unitPriceUnits * (discountPct / 100)) : 0;
+                return {
+                    productId: item.productId,
+                    quantity: qtyUnits,
+                    unitPrice: Number(unitPriceUnits.toFixed(4)),
+                    discount: Number(discountAmount.toFixed(2)),
+                    total: Number(total.toFixed(2)),
+                    ...(item.discount ? {
+                        discountReason: item.discount.reason,
+                        discountKind: item.discount.kind,
+                        discountAppliedBy: item.discount.appliedBy,
+                    } : {})
+                };
+            });
+            const validItemsSubtotal = Number(sanitizedItems.reduce((acc, item) => acc + item.total, 0).toFixed(2));
+            const validGlobalDiscount = Math.max(0, Number((cartDiscount - itemDiscounts).toFixed(2)));
+            const validTax = Number(cartTax.toFixed(2));
+            const validTotal = Number((validItemsSubtotal - validGlobalDiscount + validTax).toFixed(2));
+            const validAmountPaid = isCredit ? 0 : Number(totalPaid.toFixed(2));
+            const validChange = isCredit ? 0 : Math.max(0, Number((validAmountPaid - validTotal).toFixed(2)));
+
+            // Audit trail estruturado para o backend (persistido em colunas dedicadas)
+            const discountAuditPayload: any = {
+                global: globalDiscount ? {
+                    kind: globalDiscount.kind,
+                    value: globalDiscount.value,
+                    amount: Number(globalDiscountAmount.toFixed(2)),
+                    reason: globalDiscount.reason,
+                    appliedBy: globalDiscount.appliedBy,
+                } : null,
+                lines: cart
+                    .filter((i): i is CartItem & { discount: DiscountInfo } => i.discount !== null)
+                    .map(i => ({
+                        productId: i.productId,
+                        productName: i.product?.name,
+                        kind: i.discount.kind,
+                        value: i.discount.value,
+                        amount: Number((i.quantity * i.unitPrice * ((i.discountPct || 0) / 100)).toFixed(2)),
+                        pct: Number((i.discountPct || 0).toFixed(2)),
+                        reason: i.discount.reason,
+                        appliedBy: i.discount.appliedBy,
+                    })),
+            };
+            const hasAnyDiscount = !!discountAuditPayload.global || discountAuditPayload.lines.length > 0;
+
+            const saleData = {
+                customerId: selectedCustomer?.id,
+                items: sanitizedItems,
+                subtotal: validItemsSubtotal,
+                discount: validGlobalDiscount,
+                tax: validTax,
+                total: validTotal,
+                sessionId: activeShift?.id,
+                paymentMethod: primaryMethod,
+                amountPaid: validAmountPaid,
+                change: validChange,
+                paymentRef: JSON.stringify(paymentRefData),
+                warehouseId: activeShift?.warehouseId || undefined,
+                originModule: 'commercial',
+                ...(globalDiscount ? {
+                    discountReason: globalDiscount.reason,
+                    discountKind: globalDiscount.kind,
+                } : {}),
+                ...(hasAnyDiscount ? { discountAudit: discountAuditPayload } : {}),
+                notes: [
+                    selectedCustomer ? `Cliente: ${selectedCustomer.name}` : customerName ? `Cliente: ${customerName}` : 'Consumidor Geral',
+                    isCredit ? `CRÉDITO - Vence em ${creditDueDays} dias` : ''
+                ].filter(Boolean).join(' | ')
+            };
+
+            let saleResponse: any;
+            if (isOnline) {
+                saleResponse = await salesAPI.create(saleData);
+            } else {
+                await offlineDB.syncQueue.add({
+                    type: 'SALE',
+                    data: saleData,
+                    timestamp: Date.now(),
+                    status: 'pending',
+                    attempts: 0
+                });
+                
+                // Deduct stock locally immediately to prevent offline overselling
+                for (const item of cart) {
+                    const productToUpdate = await offlineDB.products.get(item.productId);
+                    if (productToUpdate) {
+                        const factor = item.unitMode === 'box' ? (Number(item.packSize) || 1) : 1;
+                        const unitsToDeduct = item.quantity * factor;
+                        await offlineDB.products.update(item.productId, {
+                            currentStock: Math.max(0, productToUpdate.currentStock - unitsToDeduct)
+                        });
+                    }
+                }
+                
+                // Immediately synchronize the UI list with the DB reflection
+                offlineDB.products.toArray().then(setOfflineProducts);
+
+                saleResponse = { receiptNumber: `OFF-${Date.now().toString().slice(-6)}` };
+            }
+
+            // Refresh shift summary from DB (totals are computed server-side from sales)
+            if (isOnline) {
+                queryClient.invalidateQueries({ queryKey: ['commercial', 'shift'] });
+            }
+
+            if (isOnline && appliedCampaigns.length > 0) {
+                recordCampaignUsages(selectedCustomer?.id || 'anonymous', selectedCustomer?.name || 'Avulso', cartTotal, appliedCampaigns);
+            }
+
+            // Build receipt
+            const receipt: ReceiptData = {
+                saleNumber: saleResponse.receiptNumber,
+                date: new Date(),
+                customerName: selectedCustomer?.name || customerName || 'Consumidor Geral',
+                customerPhone: selectedCustomer?.phone,
+                items: cart.map(i => ({
+                    name: i.unitMode === 'box' && (i.packSize || 1) > 1
+                        ? `${i.product.name} (cx ${i.packSize}un)`
+                        : i.product.name,
+                    code: i.product.code,
+                    quantity: i.quantity,
+                    unitPrice: i.unitPrice,
+                    discountPct: i.discountPct || 0,
+                    total: i.total
+                })),
+                subtotal: cartSubtotal,
+                discount: cartDiscount,
+                tax: cartTax,
+                total: cartTotal,
+                payments,
+                change: validChange,
+                isCredit,
+                creditDueDays: isCredit ? creditDueDays : undefined
+            };
+            setLastReceipt(receipt);
+            setShowReceiptModal(true);
+
+            // Reset cart
+            setCart([]);
+            setCustomerName('');
+            setSelectedCustomer(null);
+            setGlobalDiscount(null);
+            
+            // Invalidate products to update stock quantities immediately
+            if (isOnline) {
+                queryClient.invalidateQueries({ queryKey: ['commercial', 'products'] });
+            }
+
+            toast.success(isOnline ? `Venda ${saleResponse.receiptNumber} registada!` : `Venda offline gravada! Sincronização pendente.`);
+        } catch (err: any) {
+            const errorResponse = err.response?.data;
+            const errorMessage = errorResponse?.message || errorResponse?.error || err.message || 'Erro ao realizar venda';
+
+            if (errorResponse?.errors && Array.isArray(errorResponse.errors)) {
+                const validationErrors = errorResponse.errors
+                    .map((detail: any) => `• ${detail.label || detail.field || 'campo'}: ${detail.message}`)
+                    .join('\n');
+                toast.error(`Erro de Validação\n\n${validationErrors}`, { duration: 8000 });
+            } else {
+                toast.error(errorMessage, { duration: 6000 });
+            }
+            setShowPaymentModal(true);
+        } finally {
+            setCheckoutLoading(false);
+        }
+    };
+
+    // ── Held Sales ────────────────────────────────────────────────────────────
+    const handleHoldSale = () => {
+        if (cart.length === 0) return;
+        const held: HeldSale = {
+            id: Date.now().toString(),
+            label: selectedCustomer?.name || customerName || `Venda ${heldSales.length + 1}`,
+            cart: [...cart],
+            customerName,
+            selectedCustomer,
+            createdAt: new Date(),
+            globalDiscount
+        };
+        setHeldSales(prev => [...prev, held]);
+        setCart([]);
+        setCustomerName('');
+        setSelectedCustomer(null);
+        setGlobalDiscount(null);
+        toast.success('Venda suspensa');
+    };
+
+    const handleResumeSale = (held: HeldSale) => {
+        if (cart.length > 0) {
+            toast('Finalize ou suspenda a venda actual antes de retomar', { icon: '⚠️' });
+            return;
+        }
+        // Garantir compatibilidade com vendas suspensas antes do toggle Cx/Un
+        const restored = (held.cart || []).map((item: any) => ({
+            ...item,
+            packSize: Number(item.packSize) || Number(item.product?.packSize) || 1,
+            unitMode: item.unitMode || ((Number(item.product?.packSize) || 1) > 1 ? 'box' : 'unit'),
+        }));
+        setCart(restored);
+        setCustomerName(held.customerName);
+        setSelectedCustomer(held.selectedCustomer);
+        setGlobalDiscount(held.globalDiscount || null);
+        setHeldSales(prev => prev.filter(h => h.id !== held.id));
+        toast.success(`Venda "${held.label}" retomada`);
+    };
+
+    const handleDeleteHeld = (id: string) => {
+        setHeldSales(prev => prev.filter(h => h.id !== id));
+    };
+
+    // ── Hardware ──────────────────────────────────────────────────────────────
+    const handleToggleCashDrawer = () => {
+        setCashDrawerOpen(v => !v);
+        toast(cashDrawerOpen ? 'Gaveta fechada' : 'Gaveta aberta', { 
+            icon: cashDrawerOpen ? <HiOutlineLockClosed className="w-5 h-5 text-gray-400 dark:text-gray-500" /> : <HiOutlineBanknotes className="w-5 h-5 text-emerald-500 dark:text-emerald-400" /> 
+        });
+    };
+
+    // ── Shift ────────────────────────────────────────────────────────────────-
+    const handleOpenShift = async (openingBalance: number, warehouseId?: string) => {
+        setShiftLoading(true);
+        try {
+            await shiftAPI.open(openingBalance, warehouseId);
+            queryClient.invalidateQueries({ queryKey: ['commercial', 'shift'] });
+            setShowShiftModal(false);
+            toast.success('Turno aberto!', { icon: '✅' });
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || err?.response?.data?.error || err?.message || 'Erro ao abrir turno';
+            toast.error(msg);
+        } finally {
+            setShiftLoading(false);
+        }
+    };
+
+    const handleCloseShift = async (countedCash: number) => {
+        setShiftLoading(true);
+        try {
+            const closed = await shiftAPI.close(countedCash);
+            const diff = Number(closed.difference) || 0;
+            const total = Number(closed.totalSales) || 0;
+            toast.success(
+                `Turno fechado. Total: ${total.toLocaleString()} MTn${diff !== 0 ? ` | Diferença: ${diff > 0 ? '+' : ''}${diff.toFixed(0)} MTn` : ''}`,
+                { duration: 6000 }
+            );
+            queryClient.invalidateQueries({ queryKey: ['commercial', 'shift'] });
+            setShowShiftModal(false);
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || err?.response?.data?.error || err?.message || 'Erro ao fechar turno';
+            toast.error(msg);
+        } finally {
+            setShiftLoading(false);
+        }
+    };
+
+    const handleConfirmMovement = async (amount: number, reason: string) => {
+        setMovementLoading(true);
+        try {
+            await shiftAPI.addMovement({ 
+                amount, 
+                type: movementType === 'cash_in' ? 'suprimento' : 'sangria', 
+                reason 
+            });
+            queryClient.invalidateQueries({ queryKey: ['commercial', 'shift'] });
+            setShowMovementModal(false);
+            toast.success(movementType === 'cash_in' ? 'Entrada registada' : 'Sangria registada');
+        } catch (err: any) {
+            toast.error(err.message || 'Erro ao registar movimento');
+        } finally {
+            setMovementLoading(false);
+        }
+    };
+
+    // ── Keyboard shortcuts ────────────────────────────────────────────────────
+    const handleToggleShift = useCallback(() => {
+        if (shift) {
+            setShiftModalMode('close');
+        } else {
+            setShiftModalMode('open');
+        }
+        setShowShiftModal(true);
+    }, [shift]);
+
+    const handleReprintLast = useCallback(() => {
+        if (lastReceipt) {
+            setShowReceiptModal(true);
+        } else {
+            toast('Nenhum talão para reimprimir', { icon: '⚠️' });
+        }
+    }, [lastReceipt]);
+
+    const handleClearCart = useCallback(() => {
+        if (cart.length > 0) {
+            const ok = window.confirm('Limpar carrinho? A venda actual será descartada.');
+            if (!ok) return;
+            if (isOnline) {
+                cart.forEach(item => {
+                    (item.reservations || []).forEach((r: any) => commercialAPI.releaseItem(r.id));
+                });
+            }
+        }
+        setCart([]);
+        setPosSearch('');
+        setGlobalDiscount(null);
+    }, [cart, isOnline]);
+
+    const shortcuts = useMemo(() => [
+        { key: 'F1',     action: () => setShowShortcutsHUD(v => !v), description: 'Atalhos' },
+        { key: 'F2',     action: () => searchInputRef.current?.focus(), description: 'Busca' },
+        { key: 'F4',     action: handleOpenCheckout,   description: 'Pagar'         },
+        { key: 'F5',     action: handleHoldSale,       description: 'Suspender'     },
+        { key: 'F8',     action: handleToggleCashDrawer, description: 'Gaveta'      },
+        { key: 'F9',     action: handleReprintLast,    description: 'Reimprimir'    },
+        { key: 'F10',    action: handleToggleShift,    description: 'Turno'         },
+        { key: 'Escape', action: handleClearCart,      description: 'Limpar'        }
+    ], [handleOpenCheckout, handleToggleCashDrawer, handleHoldSale, handleReprintLast, handleToggleShift, handleClearCart]);
+
+    useKeyboardShortcuts(shortcuts);
+
+    const handleBarcodeSearch = (e: React.KeyboardEvent<HTMLInputElement>) => {
+        if (e.key === 'Enter' && posSearch.trim()) {
+            const found = products.find((p: any) =>
+                p.barcode === posSearch.trim() || p.code.toLowerCase() === posSearch.trim().toLowerCase()
+            );
+            if (found) { addToCart(found); setPosSearch(''); }
+            else if (filteredProducts.length === 1) { addToCart(filteredProducts[0]); setPosSearch(''); }
+        }
+    };
+
+    useBarcodeScanner({
+        onScan: (barcode) => {
+            const found = products.find((p: any) => p.barcode === barcode || p.code.toLowerCase() === barcode.toLowerCase());
+            if (found) { addToCart(found); toast.success(`${found.name} adicionado`); }
+        },
+        enabled: true
+    });
+
+    if (loadingProducts || loadingShift) {
+        return (
+            <div className="min-h-screen bg-slate-100 dark:bg-dark-900 p-6 space-y-6">
+                {/* Header Skeleton */}
+            <div className="h-32 bg-white dark:bg-dark-800 border border-slate-200 dark:border-white/5 rounded-2xl p-6 flex gap-6 animate-pulse shadow-sm dark:shadow-2xl">
+                    <div className="space-y-3 flex-1">
+                        <div className="h-8 bg-slate-100 dark:bg-white/5 rounded-lg w-1/3" />
+                        <div className="h-4 bg-slate-100 dark:bg-white/5 rounded-lg w-1/4" />
+                    </div>
+                    <div className="w-40 h-12 bg-slate-100 dark:bg-white/5 rounded-xl" />
+                </div>
+                
+                <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+                    <div className="lg:col-span-3 space-y-6">
+                        <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
+                            {[1, 2, 3, 4, 5, 6].map(i => (
+                                <div key={i} className="bg-white dark:bg-dark-800 border border-slate-200 dark:border-white/5 h-48 rounded-2xl p-4 flex flex-col gap-4 animate-pulse">
+                                    <div className="flex-1 bg-slate-100 dark:bg-white/5 rounded-xl" />
+                                    <div className="h-4 bg-slate-100 dark:bg-white/5 rounded-lg w-3/4" />
+                                    <div className="h-6 bg-slate-100 dark:bg-white/5 rounded-lg w-1/2" />
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                    <div className="lg:col-span-2">
+                        <div className="bg-white dark:bg-dark-800 border border-slate-200 dark:border-white/5 h-[600px] rounded-2xl p-6 space-y-6 animate-pulse shadow-sm dark:shadow-2xl">
+                            <div className="h-10 bg-slate-100 dark:bg-white/5 rounded-xl w-full" />
+                            <div className="flex-1 space-y-4">
+                                {[1, 2, 3, 4].map(i => (
+                                    <div key={i} className="flex gap-4 items-center">
+                                        <div className="h-14 w-14 bg-slate-100 dark:bg-white/5 rounded-xl" />
+                                        <div className="flex-1 space-y-2">
+                                            <div className="h-4 bg-slate-100 dark:bg-white/5 rounded-lg w-3/4" />
+                                            <div className="h-3 bg-slate-100 dark:bg-white/5 rounded-lg w-1/4" />
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                            <div className="h-32 bg-slate-100 dark:bg-white/5 rounded-2xl w-full" />
+                            <div className="h-14 bg-slate-100 dark:bg-white/5 rounded-xl w-full" />
+                        </div>
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <div className="min-h-screen bg-slate-100 dark:bg-dark-950 text-slate-900 dark:text-white space-y-2 pb-10 p-1 lg:p-1 transition-colors duration-500 overflow-x-hidden">
+            {/* Header Redesign - Gaming/Modern Style */}
+            <div className="relative group overflow-hidden bg-white dark:bg-gradient-to-br dark:from-dark-800 dark:to-dark-900 border border-slate-200 dark:border-white/5 rounded-2xl p-3 mb-2 shadow-sm dark:shadow-2xl">
+                <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-blue-500/40 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+                <div className="absolute -top-24 -right-24 w-48 h-48 bg-blue-500/5 rounded-full blur-[80px] pointer-events-none" />
+                
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 relative z-10">
+                    <div className="space-y-1">
+                        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white drop-shadow-sm">
+                            PDV COMERCIAL
+                        </h1>
+                        <div className="flex items-center gap-3 flex-wrap">
+                            <div className="flex items-center gap-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/20 rounded-lg">
+                                <div className="w-1.5 h-1.5 bg-emerald-500 rounded-full" />
+                                <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wider">Sistema Online</span>
+                            </div>
+                            
+                            {shift ? (
+                                <div className="flex items-center gap-1.5 px-3 py-1 bg-blue-500/10 border border-blue-500/20 rounded-lg">
+                                    <HiOutlinePlay className="w-3 h-3 text-blue-400" />
+                                    <span className="text-[10px] font-bold text-blue-400 uppercase tracking-wider">
+                                        Terminal: {activeWarehouse?.name || 'Geral'}
+                                    </span>
+                                </div>
+                            ) : (
+                                <div className="flex items-center gap-1.5 px-3 py-1 bg-rose-500/10 border border-rose-500/20 rounded-lg">
+                                    <HiOutlineLockClosed className="w-3 h-3 text-rose-500" />
+                                    <span className="text-[10px] font-bold text-rose-500 uppercase tracking-wider">Turno Fechado</span>
+                                </div>
+                            )}
+                            
+                            <span className="text-[10px] font-bold text-white/30 uppercase tracking-[0.2em] ml-2">
+                                Abra o turno para iniciar vendas
+                            </span>
+                        </div>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                        {!shift ? (
+                            <Button
+                                variant="primary"
+                                onClick={() => { setShiftModalMode('open'); setShowShiftModal(true); }}
+                                leftIcon={<HiOutlinePlay className="w-4 h-4" />}
+                            >
+                                Abrir Turno
+                            </Button>
+                        ) : (
+                            <div className="flex items-center gap-2">
+                                <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => { setShiftModalMode('close'); setShowShiftModal(true); }}
+                                    leftIcon={<HiOutlineStop className="w-4 h-4" />}
+                                >
+                                    Fechar Turno
+                                </Button>
+                            </div>
+                        )}
+                        
+                        <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 flex items-center justify-center hover:bg-slate-200 dark:hover:bg-white/10 transition-colors cursor-pointer group/sync">
+                            <HiOutlineCloudArrowUp className={cn("w-5 h-5 text-slate-400 dark:text-white/30 group-hover/sync:text-blue-500 dark:group-hover/sync:text-blue-400 transition-colors", pendingCount > 0 && "animate-bounce text-blue-500")} />
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            {/* Layout 60/40 */}
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-6 h-[calc(100vh-220px)]">
+                <div className="lg:col-span-3 overflow-y-auto pr-2 scrollbar-none">
+                    <CommercialProductGrid
+                        searchInputRef={searchInputRef}
+                        posSearch={posSearch}
+                        setPosSearch={setPosSearch}
+                        filteredProducts={filteredProducts}
+                        allProducts={displayProducts}
+                        posPagination={posPagination}
+                        addToCart={addToCart}
+                        handleBarcodeSearch={handleBarcodeSearch}
+                        processingActions={processingActions}
+                    />
+                </div>
+
+                <div className="lg:col-span-2">
+                    <CommercialCartPanel
+                        cart={cart}
+                        setCart={setCart}
+                        updateQuantity={updateQuantity}
+                        removeFromCart={removeFromCart}
+                        processingActions={processingActions}
+                        cartTotal={cartTotal}
+                        cartSubtotal={cartSubtotal}
+                        cartTax={cartTax}
+                        cartDiscount={cartDiscount}
+                        selectedCustomer={selectedCustomer}
+                        setSelectedCustomer={setSelectedCustomer}
+                        customerName={customerName}
+                        setCustomerName={setCustomerName}
+                        onCheckout={handleOpenCheckout}
+                        checkoutLoading={checkoutLoading}
+                        customers={displayCustomers}
+                        cashDrawerOpen={cashDrawerOpen}
+                        handleToggleCashDrawer={handleToggleCashDrawer}
+                        cashDrawerBalance={cashDrawerBalance}
+                        onOpenLineDiscount={handleOpenLineDiscount}
+                        onOpenGlobalDiscount={handleOpenGlobalDiscount}
+                        globalDiscount={globalDiscount}
+                        crmDiscount={crmDiscount}
+                        handleScaleAction={() => {
+                            // Se h um item no carrinho, pré-selecciona o último para pesagem
+                            const last = cart.at(-1);
+                            setScaleProduct(last ? { name: last.product.name, unitPrice: last.unitPrice, unit: last.product.unit } : null);
+                            setShowScaleModal(true);
+                        }}
+                        heldSales={heldSales}
+                        onResumeSale={handleResumeSale}
+                        onDeleteHeld={handleDeleteHeld}
+                        onCashMovement={(type) => {
+                            setMovementType(type);
+                            setShowMovementModal(true);
+                        }}
+                    />
+                </div>
+            </div>
+
+            {/* Modals */}
+            <CommercialPaymentModal
+                isOpen={showPaymentModal}
+                onClose={() => setShowPaymentModal(false)}
+                onConfirm={handleConfirmPayment}
+                cartTotal={cartTotal}
+                cartSubtotal={cartSubtotal}
+                cartDiscount={cartDiscount}
+                cartTax={cartTax}
+                customerName={selectedCustomer?.name || customerName}
+                selectedCustomer={selectedCustomer}
+                isLoading={checkoutLoading}
+            />
+
+            <CommercialShiftModal
+                isOpen={showShiftModal}
+                mode={shiftModalMode}
+                shift={shift}
+                onOpenShift={handleOpenShift}
+                onCloseShift={handleCloseShift}
+                onClose={() => setShowShiftModal(false)}
+                isLoading={shiftLoading}
+            />
+
+            <CommercialReceiptModal
+                isOpen={showReceiptModal}
+                receipt={lastReceipt}
+                onClose={() => setShowReceiptModal(false)}
+            />
+
+            <CommercialScaleModal
+                isOpen={showScaleModal}
+                onClose={() => setShowScaleModal(false)}
+                product={scaleProduct}
+                onConfirm={(weightG, qty) => {
+                    // Se h produto pré-seleccionado, actualiza a quantidade do último item
+                    const last = cart.at(-1);
+                    if (last) {
+                        updateQuantity(last.productId, qty);
+                        toast.success(`${last.product.name}: ${(weightG / 1000).toFixed(3)} kg`);
+                    }
+                    setShowScaleModal(false);
+                }}
+            />
+
+            <CommercialCashMovementModal
+                isOpen={showMovementModal}
+                type={movementType}
+                onClose={() => setShowMovementModal(false)}
+                onConfirm={handleConfirmMovement}
+                isLoading={movementLoading}
+            />
+
+            {/* Atalhos de teclado - overlay F1 */}
+            <CommercialShortcutsHUD
+                isOpen={showShortcutsHUD}
+                onClose={() => setShowShortcutsHUD(false)}
+            />
+
+            {/* Modal de desconto profissional */}
+            <CommercialDiscountModal
+                isOpen={!!discountModal}
+                onClose={() => setDiscountModal(null)}
+                onConfirm={handleConfirmDiscount}
+                scope={discountModal?.scope || 'global'}
+                productName={lineDiscountTarget?.product?.name}
+                baseAmount={
+                    discountModal?.scope === 'line' && lineDiscountTarget
+                        ? lineDiscountTarget.quantity * lineDiscountTarget.unitPrice
+                        : subtotalAfterLine
+                }
+                currentDiscount={
+                    discountModal?.scope === 'line'
+                        ? (lineDiscountTarget?.discount || null)
+                        : globalDiscount
+                }
+            />
+
+            {/* Badge flutuante de atalhos */}
+            <ShortcutsHintBadge onClick={() => setShowShortcutsHUD(true)} />
+
+            {(() => {
+                const busy = checkoutLoading || shiftLoading || movementLoading;
+                if (!busy) return null;
+                const message = checkoutLoading
+                    ? 'A processar a venda... Por favor, aguarde.'
+                    : shiftLoading
+                        ? 'A processar turno...'
+                        : 'A processar movimento de caixa...';
+                return <LoadingOverlay message={message} fullScreen />;
+            })()}
+        </div>
+    );
+}

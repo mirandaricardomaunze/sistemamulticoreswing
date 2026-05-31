@@ -1,0 +1,51 @@
+# Sensitive files — never commit real secrets
+.env
+*.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+backend/.env
+backend/.env.production
+# NOTE: backend/.env.example is intentionally NOT ignored — it must stay in git
+
+# Logs
+logs
+*.log
+backend/logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+node_modules
+dist
+dist-ssr
+*.local
+
+# Generated reports and scratch work
+*_report.txt
+full_audit.txt
+tailwind_ui_audit.txt
+remaining_issues.txt
+fix-output.txt
+icon-check.txt
+test.txt
+scratch/
+
+# Local AI/tooling workspaces
+.agent/
+.antigravity/
+.claude/
+.gemini/
